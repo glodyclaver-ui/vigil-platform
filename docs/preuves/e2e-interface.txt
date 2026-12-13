@@ -1,0 +1,13 @@
+Vigil · parcours de l'interface dans Chromium du 2026-12-12 (authentificateur WebAuthn virtuel)
+Commande : python scripts/e2e_interface.py . docs/captures
+
+CAPTURES : 33
+PROBLÈMES : 3
+ - console error: Failed to load resource: the server responded with a status of 403 ()
+ - console error: Failed to load resource: the server responded with a status of 403 ()
+ - console error: Failed to load resource: the server responded with a status of 403 ()
+rc=0
+
+Les 3 réponses 403 sont les 3 demandes de double validation attendues (ajout d'un équipement,
+activation de l'application d'authentification, codes de secours) : le navigateur les note dans sa console.
+Aucune violation de la politique de sécurité du contenu (CSP), aucune erreur JavaScript.

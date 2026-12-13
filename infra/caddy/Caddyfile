@@ -1,0 +1,58 @@
+# Point d'entrée unique de la plateforme Vigil
+{
+	admin off
+	auto_https disable_redirects
+}
+
+{$APP_DOMAIN} {
+	# Certificat local (démo). En production : certificat public, Caddy le gère seul.
+	tls internal {
+		protocols tls1.3
+	}
+
+	encode zstd gzip
+
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://{$APP_DOMAIN}:*; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), publickey-credentials-get=(self), publickey-credentials-create=(self)"
+		-Server
+	}
+
+	# L'espace admin : URL dédiée, jamais indexée, filtrée par adresse IP.
+	@admin path {$ADMIN_PATH} {$ADMIN_PATH}/* /auth/admin/*
+	header @admin X-Robots-Tag "noindex, nofollow, noarchive"
+	@admin_forbidden {
+		path {$ADMIN_PATH} {$ADMIN_PATH}/* /auth/admin/*
+		not remote_ip {$ADMIN_ALLOWED_CIDRS}
+	}
+
+	route {
+		# 404 plutôt que 403 : on ne confirme pas que la page existe.
+		respond @admin_forbidden 404
+		reverse_proxy /auth/* auth:8000 {
+			header_up X-Forwarded-For {remote_host}
+		}
+		reverse_proxy /.well-known/* auth:8000
+		reverse_proxy /reseau/* reseau:8000 {
+			header_up X-Forwarded-For {remote_host}
+		}
+		reverse_proxy /sauvegardes/* sauvegardes:8000 {
+			header_up X-Forwarded-For {remote_host}
+		}
+		# Interface web (fichiers statiques). Toute autre adresse -> l'application (routes dans l'ancre).
+		@assets path /css/* /js/* /img/*
+		header @assets Cache-Control "no-cache"
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

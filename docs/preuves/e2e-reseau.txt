@@ -1,0 +1,58 @@
+Vigil · essai de bout en bout (reseau) du 2026-12-12, plateforme neuve, version finale
+Commande : python scripts/e2e_reseau.py
+
+1. Sans jeton, tout est refusé
+  ✔ 401 sur l'inventaire, la vue d'ensemble et la carte
+2. Admin sans visage : aucun droit d'administration
+  ✔ mot de passe + code e-mail ne suffisent pas pour un admin (403, Face ID exigé)
+  ✔ Face ID enregistré, reconnexion mot de passe + code + visage
+3. Supervision réelle des équipements virtuels
+  ✔ 4/4 en ligne · latence moyenne 0.07 ms · sw-coeur reçoit 2926 kbit/s
+4. Flux en direct (WebSocket, jeton dans le 1er message)
+  ✔ mesure reçue en direct
+  ✔ WebSocket depuis un autre site : refusé
+5. Garde-fous d'adresse (SSRF)
+  ✔ boucle locale, métadonnées cloud, hors plage, Internet : refusés avant toute connexion
+6. Tester la connexion d'un équipement inconnu
+  ✔ sw-etage-3 répond en SNMPv3 et SSH · empreinte SHA256:9Ru8SFQaOggJ70Wu5…
+7. Découverte par rebond LLDP depuis sw-coeur
+     {'sw-coeur': 'seed', 'routeur-core': 'known', 'sw-etage-1': 'known', 'sw-etage-2': 'known', 'sw-etage-3': 'new', 'ap-hall': 'addr_missing', 'sw-labo': 'out_of_range', 'sw-ancien': 'new'}
+  ✔ nouveau / sans adresse / hors plage / connus ; sw-ancien trouvé par CDP à 2 sauts ; texte piégé de ap-hall signalé
+8. Import : empreinte confirmée + double validation (code + visage)
+  ✔ refusé sans validation, refusé avec une validation pour une autre cible, accepté, rejeu refusé
+9. Carte topologique
+     [('ap-hall', 'sw-etage-1'), ('routeur-core', 'sw-coeur'), ('sw-ancien', 'sw-etage-3'), ('sw-coeur', 'sw-etage-1'), ('sw-coeur', 'sw-etage-2'), ('sw-coeur', 'sw-etage-3'), ('sw-etage-2', 'sw-labo')]
+  ✔ 8 nœuds, 7 liens ; sw-etage-3 supervisé (5/5 en ligne)
+10. Panne simulée : arrêt de sw-etage-2
+  ✔ alerte « sw-etage-2 ne répond plus (3 relevés manqués) » + e-mail « [Vigil Réseau] sw-etage-2 ne répond plus (3 relevés manqués) »
+  ✔ alerte prise en charge (nom inscrit)
+  ✔ équipement revenu : alerte refermée automatiquement
+11. Journal d'audit en ajout seul
+     discovery.start, discovery.import, alert.ack
+  ✔ modification refusée au service, suppression refusée même au propriétaire
+  ✔ le module Réseau ne peut pas lire les comptes de Vigil Sécurité
+12. Isolation réseau
+  ✔ l'API n'atteint pas les équipements (seul le collecteur est sur le réseau labo)
+  ✔ un équipement n'atteint ni la base ni Internet
+13. Import CSV
+  ✔ colonne de mot de passe : fichier refusé (les identifiants passent par le coffre)
+     {'10.99.0.16': 'ok', '10.99.0.11': 'known', '8.8.8.8': 'refused', '10.99.0.30': 'refused'}
+  ✔ 1 testé et importé (code + visage), 1 déjà connu, 2 refusés (Internet, formule de tableur)
+14. Balayage de 10.99.0.0/27
+     {'10.99.0.1': 'no_snmp', '10.99.0.11': 'known', '10.99.0.12': 'known', '10.99.0.13': 'known', '10.99.0.14': 'known', '10.99.0.15': 'known', '10.99.0.16': 'known'}
+  ✔ 6 équipements reconnus ; ce qui répond sans SNMP est signalé ; la sonde et le collecteur ne sont jamais sondés
+15. Carte relue et comparée
+     apparus : ['sw-ancien'] · liens ajoutés : [['sw-ancien', 'sw-etage-3']]
+  ✔ carte du jour comparée à celle du démarrage ; aucun équipement en double sur la carte
+16. Boucle simulée sur sw-etage-1
+  ✔ « Boucle probable sur sw-etage-1 : 10 changements de topologie STP en un relevé »
+  ✔ topologie stable : alerte refermée
+17. Intrus : usurpation ARP de routeur-core + faux serveur DHCP
+  ✔ « Usurpation ARP : 02:42:0a:63:00:66 se fait passer pour routeur-core » · localisé : sw-etage-2, prise Gi1/0/17
+  ✔ « Serveur DHCP pirate : 10.99.0.102 (02:42:0a:63:00:66) distribue des adresses »
+  ✔ deux e-mails d'alerte envoyés
+  ✔ prise en charge inscrite ; une usurpation ne peut pas être « marquée connue »
+  ✔ aucune fausse alerte : les équipements ajoutés en cours de route ne sont plus « inconnus »
+
+TOUT EST VERT
+rc=0

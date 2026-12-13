@@ -1,0 +1,32 @@
+Vigil · essai de bout en bout (sauvegardes) du 2026-12-12, plateforme neuve, version finale
+Commande : python scripts/e2e_sauvegardes.py
+
+1. Super-administrateur : mot de passe + code + visage
+  ✔ connecté ; sans jeton, Vigil Sauvegardes répond 401
+2. Sauvegardes automatiques des 4 équipements inscrits
+     non-conformités : {'routeur-core': [], 'sw-coeur': [], 'sw-etage-1': [], 'sw-etage-2': ['dai']}
+  ✔ sauvegardées sans intervention ; sw-etage-2 signalé : Dynamic ARP Inspection absente
+3. Aucun secret lisible par l'API
+  ✔ secret SNMP (ab76…) et mots de passe remplacés par une empreinte
+4. Modification faite en dehors de Vigil (sw-etage-1)
+  ✔ nouvelle version, différence « -no ip http server / +ip http server », 2 e-mails (modifié hors Vigil, non conforme)
+5. Téléchargement : code + visage, version masquée uniquement
+  ✔ fichier "sw-etage-1-20261212-1335.txt" sans aucun secret
+6. Restauration de la version précédente (compte de modification, minuteur, vérification)
+      appliqué → vérification → confirmé
+  ✔ appliquée, équipement vérifié (ping, SSH, SNMP), puis confirmée ; de nouveau conforme
+7. Second administrateur (bob)
+  ✔ inscrit, visage enregistré, nommé administrateur par le super-admin (code + visage)
+8. Déploiement : activer DAI sur sw-etage-2 (quatre yeux)
+      {'sw-etage-2': 'appliqué', 'sw-etage-1': 'appliqué'}
+  ✔ refusé à son auteur, approuvé par bob (code + visage), appliqué et confirmé : sw-etage-2 conforme
+9. Déploiement dangereux : la gestion est coupée → retour automatique
+      {'sw-etage-1': 'échec (retour automatique)', 'routeur-core': 'non lancé (arrêt à la première erreur)', 'sw-coeur': 'non lancé (arrêt à la première erreur)'}
+  ✔ équipement test en échec de vérification : pas de confirmation, lots suivants jamais lancés
+  ✔ au bout de 60 s, sw-etage-1 est revenu seul à sa configuration ; e-mail « déploiement arrêté »
+10. Journal
+     backup.download, backup.restore, backup.run, backup.settings, deploy.approve, deploy.create, deploy.refused
+  ✔ téléchargement, restauration, déploiements (et refus) inscrits avec leur auteur
+
+TOUT EST VERT
+rc=0

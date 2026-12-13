@@ -1,0 +1,7 @@
+-r requirements.txt
+pytest==9.1.1
+pytest-asyncio==1.5.0
+aiosqlite==0.22.1
+fakeredis==2.41.0
+bandit
+pip-audit

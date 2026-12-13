@@ -1,0 +1,403 @@
+# Plateforme Vigil — un seul lancement pour tout : `make up`
+# (équivalent : sh scripts/init-env.sh && docker compose up -d --build)
+#
+# Réseaux :
+#   edge     → seul réseau qui publie un port (443, via Caddy)
+#   app      → services applicatifs, interne
+#   data     → bases de données, interne, sans accès Internet
+#   egress   → sortie Internet contrôlée (e-mails réels, réputation d'IP)
+#
+#   lab      → labo de démonstration 10.99.0.0/24, interne : seuls le collecteur et les
+#              équipements virtuels y sont. L'API Réseau n'y a PAS accès (elle n'ouvre
+#              jamais de connexion vers un équipement : c'est le rôle du collecteur).
+#
+# Le module Sauvegardes s'ajoutera ici.
+
+name: vigil
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-reseau-image: &reseau-image
+  build:
+    context: ./services/reseau
+  image: vigil/reseau:local
+
+x-reseau-env: &reseau-env
+  AUTH_ISSUER: https://${APP_DOMAIN}:${HTTPS_PORT:-8443}
+  AUTH_INTERNAL_URL: http://auth:8000
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+  DB_SEARCH_PATH: reseau
+  AUDIT_HMAC_KEY: ${RESEAU_AUDIT_HMAC_KEY:?}
+
+x-lab-device: &lab-device
+  build:
+    context: ./infra/lab-device
+  image: vigil/lab-device:local
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - lab_keys:/labkeys:ro
+  depends_on:
+    reseau-migrate: { condition: service_completed_successfully }
+
+x-lab-snmp: &lab-snmp
+  LAB_SNMP_USER: ${LAB_SNMP_USER:-vigil-mon}
+  LAB_SNMP_AUTH: ${LAB_SNMP_AUTH:?}
+  LAB_SNMP_PRIV: ${LAB_SNMP_PRIV:?}
+
+x-auth-image: &auth-image
+  build:
+    context: ./services/auth
+  image: vigil/auth:local
+
+services:
+  # ---------------------------------------------------------------- point d'entrée
+  proxy:
+    image: caddy:2-alpine
+    <<: *hardened
+    cap_add: [NET_BIND_SERVICE]
+    ports:
+      - "127.0.0.1:${HTTPS_PORT:-8443}:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?lancez make up}
+      ADMIN_PATH: ${ADMIN_PATH:?lancez make up}
+      ADMIN_ALLOWED_CIDRS: ${ADMIN_ALLOWED_CIDRS:-private_ranges}
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./infra/web:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    tmpfs: [/tmp]
+    depends_on:
+      auth: { condition: service_healthy }
+      reseau: { condition: service_healthy }
+      sauvegardes: { condition: service_healthy }
+    networks: [edge, app]
+
+  # ---------------------------------------------------------------- Vigil Auth
+  migrate:
+    <<: [*hardened, *auth-image]
+    restart: "no"
+    command: ["python", "-m", "app.migrate"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://vigil_migrator:${DB_MIGRATOR_PASSWORD:?}@db:5432/${POSTGRES_DB:?}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:?}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?}
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [data]
+
+  auth:
+    <<: [*hardened, *auth-image]
+    tmpfs: [/tmp]
+    environment:
+      APP_ENV: production
+      PUBLIC_ORIGIN: https://${APP_DOMAIN}:${HTTPS_PORT:-8443}
+      WEBAUTHN_RP_ID: ${APP_DOMAIN}
+      DATABASE_URL: postgresql+asyncpg://vigil_runtime:${DB_RUNTIME_PASSWORD:?}@db:5432/${POSTGRES_DB}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+      SIGNING_KEY_PEM_B64: ${SIGNING_KEY_PEM_B64:?}
+      OTP_HMAC_KEY: ${OTP_HMAC_KEY:?}
+      REFRESH_PEPPER: ${REFRESH_PEPPER:?}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MAIL_FROM: ${MAIL_FROM:-no-reply@vigil.local}
+      CHECK_PWNED_PASSWORDS: ${CHECK_PWNED_PASSWORDS:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/auth/health', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    networks: [app, data, egress]
+
+  # ---------------------------------------------------------------- Vigil Réseau
+  reseau-migrate:
+    <<: [*hardened, *reseau-image]
+    restart: "no"
+    command: ["python", "-m", "app.migrate"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://vigil_migrator:${DB_MIGRATOR_PASSWORD}@db:5432/${POSTGRES_DB}
+      DB_SEARCH_PATH: reseau
+      VAULT_PUBLIC_KEY_PEM_B64: ${VAULT_PUBLIC_KEY_PEM_B64:?}
+      DEFAULT_ALLOWED_RANGES: ${RESEAU_ALLOWED_RANGES:-10.99.0.0/24}
+      BACKUP_INTERVAL_MINUTES: ${BACKUP_INTERVAL_MINUTES:-60}
+      BACKUP_REVERT_TIMER_S: ${BACKUP_REVERT_TIMER_S:-120}
+      LAB_ENABLED: ${LAB_ENABLED:-true}
+      LAB_KEYS_DIR: /labkeys
+      <<: *lab-snmp
+    user: "10001:10001"
+    volumes:
+      - lab_keys:/labkeys
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    networks: [data]
+
+  reseau:
+    <<: [*hardened, *reseau-image]
+    tmpfs: [/tmp]
+    environment:
+      <<: *reseau-env
+      DATABASE_URL: postgresql+asyncpg://reseau_runtime:${DB_RESEAU_PASSWORD}@db:5432/${POSTGRES_DB}
+      VAULT_PUBLIC_KEY_PEM_B64: ${VAULT_PUBLIC_KEY_PEM_B64}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/reseau/health', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      reseau-migrate: { condition: service_completed_successfully }
+      auth: { condition: service_healthy }
+    networks: [app, data]
+
+  collecteur:
+    <<: [*hardened, *reseau-image]
+    command: ["python", "-m", "app.collector"]
+    tmpfs: [/tmp]
+    # ping sans privilège (socket ICMP « datagram ») : aucune capacité réseau accordée
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+    environment:
+      <<: *reseau-env
+      DATABASE_URL: postgresql+asyncpg://reseau_runtime:${DB_RESEAU_PASSWORD}@db:5432/${POSTGRES_DB}
+      VAULT_PRIVATE_KEY_PEM_B64: ${VAULT_PRIVATE_KEY_PEM_B64:?}
+      OWN_ADDRESSES: 10.99.0.10,10.99.0.9
+      POLL_INTERVAL_SECONDS: ${RESEAU_POLL_INTERVAL:-5}
+      NOTIFY_EMAIL_TO: ${RESEAU_NOTIFY_EMAIL_TO:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+    depends_on:
+      reseau-migrate: { condition: service_completed_successfully }
+    networks:
+      data: {}
+      egress: {}
+      lab: { ipv4_address: 10.99.0.10 }
+
+  sonde:
+    # Sonde passive : lit seulement les en-têtes ARP et DHCP. Ni base de données, ni identifiants.
+    # Seule capacité : NET_RAW (écouter et envoyer des trames). Docker ne transmet une capacité qu'à
+    # root : la sonde tourne donc en root, mais avec CETTE seule capacité, disque en lecture seule et
+    # no-new-privileges. En production : interface reliée à un port miroir (SPAN).
+    <<: [*hardened, *reseau-image]
+    command: ["python", "-m", "app.probe"]
+    user: "0:0"
+    cap_add: [NET_RAW]
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      PROBE_INTERFACE: ${PROBE_INTERFACE:-}
+      PROBE_ADDRESS: 10.99.0.9
+    depends_on:
+      redis: { condition: service_healthy }
+    networks:
+      lab: { ipv4_address: 10.99.0.9 }
+      data: {}
+
+  # ---------------------------------------------------------------- Vigil Sauvegardes
+  sauvegardes:
+    # API seule : versions masquées, conformité, demandes de restauration et de déploiement.
+    # Ne touche aucun équipement (c'est le collecteur) et n'a que la clé PUBLIQUE du coffre.
+    <<: [*hardened, *reseau-image]
+    command: ["uvicorn", "app.backup_main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"]
+    tmpfs: [/tmp]
+    environment:
+      <<: *reseau-env
+      DATABASE_URL: postgresql+asyncpg://reseau_runtime:${DB_RESEAU_PASSWORD}@db:5432/${POSTGRES_DB}
+      VAULT_PUBLIC_KEY_PEM_B64: ${VAULT_PUBLIC_KEY_PEM_B64}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/sauvegardes/health', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      reseau-migrate: { condition: service_completed_successfully }
+      auth: { condition: service_healthy }
+    networks: [app, data]
+
+  # ---------------------------------------------------------------- labo virtuel (démo)
+  # Cinq équipements simulés. sw-etage-3 n'est pas dans l'inventaire : la découverte le trouve.
+  # Voisins annoncés sans conteneur : ap-hall (pas d'adresse) et sw-labo (hors plage autorisée).
+  lab-routeur-core:
+    <<: *lab-device
+    hostname: routeur-core
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: routeur-core
+      LAB_OS: "Cisco IOS XE Software, Version 17.9.4 (virtuel Vigil)"
+      LAB_MODEL: ISR 4331
+      LAB_CHASSIS: "52:54:00:99:00:11"
+      LAB_NEIGHBORS: "Gi0/0/1|52:54:00:99:00:12|Te1/0/1|uplink|sw-coeur|Cisco IOS XE|10.99.0.12"
+      LAB_TRAFFIC_PEERS: 10.99.0.12
+      LAB_TRAFFIC_KBPS: "800"
+    mac_address: "52:54:00:99:00:11"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.11 } }
+
+  lab-sw-coeur:
+    <<: *lab-device
+    hostname: sw-coeur
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: sw-coeur
+      LAB_OS: "Cisco IOS XE Software, Catalyst L3 Switch, Version 17.9.4 (virtuel Vigil)"
+      LAB_MODEL: Catalyst 9300-48P
+      LAB_CHASSIS: "52:54:00:99:00:12"
+      LAB_NEIGHBORS: "Te1/0/1|52:54:00:99:00:11|Gi0/0/1|wan|routeur-core|Cisco IOS XE|10.99.0.11;Gi1/0/1|52:54:00:99:00:13|Gi1/0/48|uplink|sw-etage-1|Cisco IOS XE|10.99.0.13;Gi1/0/2|52:54:00:99:00:14|Gi1/0/48|uplink|sw-etage-2|Cisco IOS XE|10.99.0.14;Gi1/0/3|52:54:00:99:00:15|Gi1/0/48|uplink|sw-etage-3|Cisco IOS XE|10.99.0.15"
+      LAB_TRAFFIC_PEERS: 10.99.0.13,10.99.0.14
+      LAB_TRAFFIC_KBPS: "1500"
+    mac_address: "52:54:00:99:00:12"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.12 } }
+
+  lab-sw-etage-1:
+    <<: *lab-device
+    hostname: sw-etage-1
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: sw-etage-1
+      LAB_OS: "Cisco IOS XE Software, Catalyst 9200, Version 17.9.4 (virtuel Vigil)"
+      LAB_MODEL: Catalyst 9200-24P
+      LAB_CHASSIS: "52:54:00:99:00:13"
+      LAB_NEIGHBORS: "Gi1/0/48|52:54:00:99:00:12|Gi1/0/1|uplink|sw-coeur|Cisco IOS XE|10.99.0.12;Gi1/0/22|3c:52:82:4a:10:7e|eth0|radio|ap-hall|<img src=x onerror=alert(1)> AP-515|"
+      LAB_TRAFFIC_PEERS: 10.99.0.12
+      LAB_TRAFFIC_KBPS: "300"
+    mac_address: "52:54:00:99:00:13"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.13 } }
+
+  lab-sw-etage-2:
+    <<: *lab-device
+    hostname: sw-etage-2
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: sw-etage-2
+      LAB_PROFILE: sans-dai          # conformité : Dynamic ARP Inspection absente
+      LAB_OS: "Cisco IOS XE Software, Catalyst 9200, Version 17.9.4 (virtuel Vigil)"
+      LAB_MODEL: Catalyst 9200-24P
+      LAB_CHASSIS: "52:54:00:99:00:14"
+      LAB_NEIGHBORS: "Gi1/0/48|52:54:00:99:00:12|Gi1/0/2|uplink|sw-coeur|Cisco IOS XE|10.99.0.12;Gi1/0/40|aa:bb:cc:dd:ee:ff|Gi0/1|labo|sw-labo|Cisco IOS|172.16.5.2"
+      LAB_FDB: "02:42:0a:63:00:66|Gi1/0/17"
+      LAB_TRAFFIC_PEERS: 10.99.0.12
+      LAB_TRAFFIC_KBPS: "300"
+    mac_address: "52:54:00:99:00:14"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.14 } }
+
+  lab-sw-etage-3:
+    <<: *lab-device
+    hostname: sw-etage-3
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: sw-etage-3
+      LAB_OS: "Cisco IOS XE Software, Catalyst 9200, Version 17.9.4 (virtuel Vigil)"
+      LAB_MODEL: Catalyst 9200-24P
+      LAB_CHASSIS: "52:54:00:99:00:15"
+      LAB_NEIGHBORS: "Gi1/0/48|52:54:00:99:00:12|Gi1/0/3|uplink|sw-coeur|Cisco IOS XE|10.99.0.12"
+      LAB_CDP: "Gi1/0/24|sw-ancien.vigil.lab|Fa0/24|cisco WS-C2960-24TT-L|Cisco IOS Software, C2960 15.0(2)SE11|10.99.0.16"
+      LAB_TRAFFIC_PEERS: 10.99.0.12
+      LAB_TRAFFIC_KBPS: "200"
+    mac_address: "52:54:00:99:00:15"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.15 } }
+
+  lab-sw-ancien:
+    # Vieux switch Cisco sans LLDP : annoncé seulement en CDP par sw-etage-3 (découverte à 2 sauts).
+    <<: *lab-device
+    hostname: sw-ancien
+    environment:
+      <<: *lab-snmp
+      LAB_NAME: sw-ancien
+      LAB_PROFILE: ancien            # conformité : Telnet, serveur HTTP, communauté SNMP
+      LAB_OS: "Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11 (virtuel Vigil)"
+      LAB_MODEL: Catalyst 2960-24TT
+      LAB_CHASSIS: "52:54:00:99:00:16"
+      LAB_TRAFFIC_PEERS: 10.99.0.15
+      LAB_TRAFFIC_KBPS: "100"
+    mac_address: "52:54:00:99:00:16"     # MAC fixe, comme un vrai équipement (= châssis LLDP)
+    networks: { lab: { ipv4_address: 10.99.0.16 } }
+
+  lab-intrus:
+    # Attaque simulée, lancée à la demande seulement : make lab-intrus
+    image: vigil/lab-device:local
+    profiles: [intrusion]
+    entrypoint: ["python3", "/usr/local/lib/lab/intrus.py"]
+    hostname: intrus
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    mac_address: "02:42:0a:63:00:66"
+    networks: { lab: { ipv4_address: 10.99.0.102 } }
+
+  # ---------------------------------------------------------------- données
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      DB_MIGRATOR_PASSWORD: ${DB_MIGRATOR_PASSWORD}
+      DB_RUNTIME_PASSWORD: ${DB_RUNTIME_PASSWORD}
+      DB_RESEAU_PASSWORD: ${DB_RESEAU_PASSWORD:?}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [data]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [data]
+
+  # ---------------------------------------------------------------- démo uniquement
+  mailpit:
+    image: axllent/mailpit:latest   # à épingler par digest en production
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+    networks: [egress]
+
+networks:
+  edge: {}
+  app: { internal: true }
+  data: { internal: true }
+  egress: {}
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.99.0.0/24 }]
+
+volumes:
+  lab_keys:
+  db_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

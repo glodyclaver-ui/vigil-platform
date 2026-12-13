@@ -1,0 +1,8 @@
+.env
+*.pem
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.db
+vigil-ca.crt

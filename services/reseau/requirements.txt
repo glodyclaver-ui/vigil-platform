@@ -1,0 +1,14 @@
+fastapi==0.167.0
+uvicorn[standard]==0.54.0
+SQLAlchemy[asyncio]==2.1.10
+asyncpg==0.32.0
+PyJWT==2.15.0
+cryptography==50.0.1
+redis==8.2.0
+pydantic==2.13.5
+pydantic-settings==2.16.4
+httpx==0.29.0
+aiosmtplib==5.1.3
+pysnmp==7.1.36
+asyncssh==2.24.2
+icmplib==3.0.4

@@ -1,0 +1,62 @@
+name: CI sécurité
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  services:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [auth, reseau]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dépendances
+        run: pip install -r requirements-dev.txt
+      - name: Tests de sécurité (un test par menace STRIDE)
+        run: python -m pytest -q
+      - name: Analyse statique (bandit)
+        run: bandit -q -r app
+      - name: Dépendances vulnérables (pip-audit)
+        run: pip-audit -r requirements.txt
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Aucun secret commité (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Démarrage complet de la plateforme
+        run: |
+          sh scripts/init-env.sh
+          docker compose up -d --build --wait
+          curl -skf --tlsv1.3 https://localhost:8443/auth/health
+          curl -skf --tlsv1.3 https://localhost:8443/reseau/health
+          # sans jeton : refus
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/reseau/devices)" = 401
+          # TLS 1.2 doit être refusé
+          ! curl -sk --tls-max 1.2 https://localhost:8443/auth/health
+      - name: Scan dynamique OWASP ZAP (base)
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: https://localhost:8443/auth/health
+          allow_issue_writing: false
